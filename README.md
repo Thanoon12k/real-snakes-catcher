@@ -2,8 +2,7 @@
 
 > 🌐 **Portfolio:** [see this project in my 3D portfolio](https://thanoon-pro.netlify.app/app/snake-catcher) · [all my work](https://thanoon-pro.netlify.app/)
 
-A Flutter Android app that turns an old phone into a motion-triggered camera.
-It's built for watching a room at night, for example for a snake or a rat.
+A Flutter Android app that turns an old phone into a motion-triggered camera. It does not identify animals or guarantee safety. Enable the camera only in an area where recording is permitted. Capture is foreground-only and Telegram sharing requires a separate opt-in.
 
 ## What it does
 
@@ -35,8 +34,8 @@ It's built for watching a room at night, for example for a snake or a rat.
 2. In the app, open **Settings**:
    - turn on **Telegram alerts**
    - paste the **Bot token**
-   - choose a secret **Join code**, for example `garden2026`
-3. Each person (you included) opens the bot and sends `/start garden2026`.
+   - choose a secret **Join code**, at least 12 characters (use a unique secret)
+3. Each person (you included) opens the bot and sends `/start <your-secret-code>`.
    They then show up under **Subscribers**, and you can remove them there.
 4. Press **Save & send test**.
 

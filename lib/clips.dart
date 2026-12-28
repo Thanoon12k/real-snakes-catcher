@@ -21,8 +21,39 @@ class Clips {
         '${two(t.hour)}${two(t.minute)}${two(t.second)}';
   }
 
-  static Future<File> fileFor(String id) async =>
-      File('${(await folder()).path}/snake_$id.mp4');
+  static bool validId(String id) => RegExp(r'^\d{8}_\d{6}
+
+  static String? idOf(File f) {
+    final name = f.uri.pathSegments.last;
+    if (!name.startsWith('snake_') || !name.endsWith('.mp4')) return null;
+    final id = name.substring(6, name.length - 4);
+    return validId(id) ? id : null;
+  }
+
+  /// Newest first.
+  static Future<List<File>> list() async {
+    final files = (await folder())
+        .listSync()
+        .whereType<File>()
+        .where((f) => idOf(f) != null)
+        .toList();
+    files.sort((a, b) => idOf(b)!.compareTo(idOf(a)!));
+    return files;
+  }
+
+  static String sizeText(int bytes) => bytes >= 1024 * 1024
+      ? '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB'
+      : '${(bytes / 1024).toStringAsFixed(0)} KB';
+
+  static String lengthText(int seconds) =>
+      seconds < 60 ? '$seconds s' : '${seconds ~/ 60} min';
+}
+).hasMatch(id);
+
+  static Future<File> fileFor(String id) async {
+    if (!validId(id)) throw ArgumentError('Invalid clip ID');
+    return File('${(await folder()).path}/snake_$id.mp4');
+  }
 
   static String? idOf(File f) {
     final name = f.uri.pathSegments.last;
