@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import 'telegram_bot.dart';
 
@@ -39,7 +40,13 @@ class _SettingsPageState extends State<SettingsPage> {
     if (mounted) setState(() {});
   }
 
-  Future<void> _save({bool close = true}) async {
+  Future<bool> _save({bool close = true}) async {
+    final previous = widget.bot;
+    if (enabled && (!TelegramBot.validToken(token.text) || (code.text.trim().isNotEmpty && !TelegramBot.validJoinCode(code.text.trim())) || (owner.text.trim().isNotEmpty && !TelegramBot.validChat(owner.text.trim())))) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Provide a valid bot token, private positive chat ID, and a join code of at least 12 characters if used.')));
+      return false;
+    }
+    if (previous.token != token.text.trim() || previous.joinCode != code.text.trim() || previous.ownerChatId != owner.text.trim()) { previous.resetSubscribers(); }
     final bot = widget.bot
       ..token = token.text.trim()
       ..joinCode = code.text.trim()
@@ -50,12 +57,13 @@ class _SettingsPageState extends State<SettingsPage> {
     await (await SharedPreferences.getInstance())
         .setString('cameraMode', cameraMode);
     if (close && mounted) Navigator.pop(context, cameraMode);
+    return true;
   }
 
   Future<void> _test() async {
     setState(() => testing = true);
-    await _save(close: false);
-    final sent = await widget.bot.sendTestMessage();
+    if (!await _save(close: false)) { if (mounted) setState(() => testing = false); return; }
+    final sent = widget.bot.ready ? await widget.bot.sendTestMessage() : 0;
     if (!mounted) return;
     setState(() => testing = false);
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
@@ -98,7 +106,15 @@ class _SettingsPageState extends State<SettingsPage> {
               'Sends the first photo of each motion to all subscribers. '
               'Videos are only sent when someone asks for one.'),
           value: enabled,
-          onChanged: (v) => setState(() => enabled = v),
+          onChanged: (v) async {
+            if (!v) { setState(() => enabled = false); return; }
+            final confirm = await showDialog<bool>(context: context, builder: (context) => AlertDialog(
+              title: const Text('Share motion media with Telegram?'),
+              content: const Text('Telegram receives the bot token and chat identifiers, motion photos and messages, and full clips (including audio) when a subscriber requests them. Recipients may save or forward that media. Only invite trusted people. Use only in places where recording and sharing are permitted. Disable this option to stop future sharing.'),
+              actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')), FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Allow Telegram sharing'))],
+            ));
+            if (mounted && confirm == true) setState(() => enabled = true);
+          },
         ),
         TextField(
           controller: token,
@@ -111,11 +127,13 @@ class _SettingsPageState extends State<SettingsPage> {
         const SizedBox(height: 12),
         TextField(
           controller: code,
+          obscureText: true,
           autocorrect: false,
+          enableSuggestions: false,
           decoration: const InputDecoration(
               labelText: 'Join code (secret)',
               helperText:
-                  'People subscribe by sending:  /start <join code>  to the bot',
+                  'At least 12 characters. Share the code only with trusted people.',
               helperMaxLines: 2),
         ),
         const SizedBox(height: 12),
@@ -166,7 +184,14 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           ),
         const SizedBox(height: 24),
-        FilledButton(onPressed: _save, child: const Text('Save')),
+        FilledButton(onPressed: () => _save(), child: const Text('Save')),
+        TextButton(onPressed: () => launchUrl(Uri.parse('https://thanoon12k.github.io/app-privacy-policies/snakes/'), mode: LaunchMode.externalApplication), child: const Text('Privacy policy')),
+        TextButton(onPressed: () async {
+          final confirm = await showDialog<bool>(context: context, builder: (context) => AlertDialog(title: const Text('Forget Telegram configuration?'), content: const Text('This removes local bot credentials and subscribers. Existing messages and media on Telegram must be deleted there separately.'), actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')), FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Forget'))]));
+          if (confirm != true || !mounted) return;
+          setState(() { enabled = false; token.clear(); code.clear(); owner.clear(); });
+          await _save(close: false);
+        }, child: const Text('Forget Telegram configuration')),
       ]),
     );
   }

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -23,6 +24,7 @@ class TelegramBot extends ChangeNotifier {
   /// Telegram refuses bot uploads bigger than 50 MB.
   static const maxUpload = 50 * 1024 * 1024;
 
+  static const _secrets = FlutterSecureStorage();
   String token = '', joinCode = '', ownerChatId = '';
   bool enabled = false;
   List<Subscriber> subscribers = [];
@@ -36,21 +38,29 @@ class TelegramBot extends ChangeNotifier {
   final Map<String, Set<String>> _waitingForVideo = {};
   int _offset = 0, _pollGeneration = 0;
 
-  bool get ready => enabled && token.isNotEmpty;
+  static bool validToken(String value) => RegExp(r'^\d+:[A-Za-z0-9_-]{20,}$').hasMatch(value.trim());
+  static bool validChat(String value) => RegExp(r'^\d+$').hasMatch(value);
+  static bool validJoinCode(String value) => value.length >= 12;
+  bool get ready => enabled && validToken(token);
 
   Set<String> get recipients => {
-        if (ownerChatId.isNotEmpty) ownerChatId,
-        for (final s in subscribers) s.id,
+        if (validChat(ownerChatId)) ownerChatId,
+        for (final s in subscribers) if (validChat(s.id)) s.id,
       };
 
   bool isSubscribed(String chatId) => recipients.contains(chatId);
 
   Future<void> load() async {
     final p = await SharedPreferences.getInstance();
-    token = p.getString('botToken') ?? '';
+    token = await _secrets.read(key: 'botToken') ?? p.getString('botToken') ?? '';
     ownerChatId = p.getString('chatId') ?? '';
-    enabled = p.getBool('telegramEnabled') ?? false;
-    joinCode = p.getString('joinCode') ?? '';
+    enabled = (p.getBool('telegramConsentV2') ?? false) && (p.getBool('telegramEnabled') ?? false);
+    joinCode = await _secrets.read(key: 'joinCode') ?? p.getString('joinCode') ?? '';
+    // Migrate old preferences into encrypted storage; require consent on upgrade.
+    if (token.isNotEmpty) await _secrets.write(key: 'botToken', value: token);
+    if (joinCode.isNotEmpty) await _secrets.write(key: 'joinCode', value: joinCode);
+    await p.remove('botToken');
+    await p.remove('joinCode');
     _offset = p.getInt('updateOffset') ?? 0;
     final raw = p.getString('subscribers');
     if (raw != null) {
@@ -64,10 +74,12 @@ class TelegramBot extends ChangeNotifier {
 
   Future<void> save() async {
     final p = await SharedPreferences.getInstance();
-    await p.setString('botToken', token);
+    if (token.isEmpty) { await _secrets.delete(key: 'botToken'); } else { await _secrets.write(key: 'botToken', value: token); }
     await p.setString('chatId', ownerChatId);
     await p.setBool('telegramEnabled', enabled);
-    await p.setString('joinCode', joinCode);
+    await p.setInt('updateOffset', _offset);
+    await p.setBool('telegramConsentV2', enabled);
+    if (joinCode.isEmpty) { await _secrets.delete(key: 'joinCode'); } else { await _secrets.write(key: 'joinCode', value: joinCode); }
     await p.setString(
         'subscribers', jsonEncode([for (final s in subscribers) s.toJson()]));
     notifyListeners();
@@ -76,17 +88,17 @@ class TelegramBot extends ChangeNotifier {
   // ---------------------------------------------------------------- API
 
   Uri _api(String method) =>
-      Uri.parse('https://api.telegram.org/bot${token.trim()}/$method');
+      Uri.https('api.telegram.org', '/bot${token.trim()}/$method');
 
   Future<Map<String, dynamic>?> _call(String method, Map<String, String> body,
       {Duration timeout = const Duration(seconds: 20)}) async {
     try {
       final r = await http.post(_api(method), body: body).timeout(timeout);
       final json = jsonDecode(r.body) as Map<String, dynamic>;
-      if (json['ok'] != true) lastError = '${json['description']}';
+      if (json['ok'] != true) lastError = 'Telegram declined the request.';
       return json;
     } catch (e) {
-      lastError = '$e';
+      lastError = 'Telegram connection failed.';
       return null;
     }
   }
@@ -99,10 +111,10 @@ class TelegramBot extends ChangeNotifier {
         ..files.add(file);
       final res = await req.send().timeout(timeout);
       final json = jsonDecode(await res.stream.bytesToString()) as Map;
-      if (json['ok'] != true) lastError = '${json['description']}';
+      if (json['ok'] != true) lastError = 'Telegram declined the request.';
       return json['ok'] == true;
     } catch (e) {
-      lastError = '$e';
+      lastError = 'Telegram connection failed.';
       return false;
     }
   }
@@ -167,8 +179,9 @@ class TelegramBot extends ChangeNotifier {
   /// for it while it was still recording.
   Future<void> clipReady(String id) async {
     final waiting = _waitingForVideo.remove(id);
-    if (waiting == null) return;
+    if (!ready || waiting == null) return;
     for (final chat in waiting) {
+      if (!ready || !isSubscribed(chat)) continue;
       await _sendVideo(chat, id);
     }
   }
@@ -177,6 +190,7 @@ class TelegramBot extends ChangeNotifier {
   Future<bool> sendVideoTo(String chatId, String id) => _sendVideo(chatId, id);
 
   Future<bool> _sendVideo(String chatId, String id) async {
+    if (!ready || !isSubscribed(chatId) || !Clips.validId(id)) return false;
     final file = await Clips.fileFor(id);
     if (!await file.exists()) {
       await sendText(
@@ -213,6 +227,7 @@ class TelegramBot extends ChangeNotifier {
       await sendText(chatId, 'No recordings yet. / لا توجد تسجيلات بعد');
       return;
     }
+    if (!Clips.validId(id)) { await sendText(chatId, 'Invalid recording ID.'); return; }
     if (isRecording(id)) {
       _waitingForVideo.putIfAbsent(id, () => {}).add(chatId);
       await sendText(chatId,
@@ -237,6 +252,13 @@ class TelegramBot extends ChangeNotifier {
 
   void stopPolling() => _pollGeneration++;
 
+  void resetSubscribers() {
+    stopPolling();
+    subscribers.clear();
+    _waitingForVideo.clear();
+    _offset = 0;
+  }
+
   Future<void> _poll(int gen) async {
     while (gen == _pollGeneration && ready) {
       try {
@@ -248,25 +270,24 @@ class TelegramBot extends ChangeNotifier {
         if (gen != _pollGeneration) return;
         final json = jsonDecode(r.body) as Map<String, dynamic>;
         if (json['ok'] != true) {
-          lastError = '${json['description']}';
-          // A webhook blocks getUpdates; remove it so the app can listen.
-          if (r.statusCode == 409 && lastError.contains('webhook')) {
-            await _call('deleteWebhook', {});
-          }
+          lastError = 'Telegram declined the request.';
+          // Do not modify a remotely configured webhook.
+          if (r.statusCode == 409) { lastError = 'Bot is already in use. Configure a dedicated bot.'; return; }
           await Future.delayed(const Duration(seconds: 10));
           continue;
         }
         for (final u in json['result'] as List) {
+          if (gen != _pollGeneration || !ready) return;
           _offset = (u['update_id'] as int) + 1;
           try {
             await _handle(u as Map<String, dynamic>);
           } catch (e) {
-            debugPrint('Telegram update failed: $e');
+            debugPrint('Telegram update failed');
           }
         }
         (await SharedPreferences.getInstance()).setInt('updateOffset', _offset);
       } catch (e) {
-        lastError = '$e';
+        lastError = 'Telegram connection failed.';
         await Future.delayed(const Duration(seconds: 5));
       }
     }
@@ -275,6 +296,7 @@ class TelegramBot extends ChangeNotifier {
   Future<void> _handle(Map<String, dynamic> u) async {
     final cq = u['callback_query'];
     if (cq != null) {
+      if (cq['message']?['chat']?['type'] != 'private') return;
       final chatId = '${cq['message']?['chat']?['id'] ?? cq['from']['id']}';
       final data = '${cq['data'] ?? ''}';
       await _call('answerCallbackQuery', {
@@ -287,7 +309,7 @@ class TelegramBot extends ChangeNotifier {
     }
 
     final msg = u['message'];
-    if (msg == null) return;
+    if (msg == null || msg['chat']?['type'] != 'private') return;
     final chatId = '${msg['chat']['id']}';
     final from = msg['from'] ?? {};
     final name = [from['first_name'], from['last_name'], msg['chat']['title']]
@@ -300,7 +322,7 @@ class TelegramBot extends ChangeNotifier {
 
     if (!isSubscribed(chatId)) {
       final code = command == '/start' ? arg : text;
-      if (joinCode.isNotEmpty && code == joinCode) {
+      if (validJoinCode(joinCode) && code == joinCode) {
         subscribers.add(Subscriber(chatId, name.isEmpty ? chatId : name));
         await save();
         await sendText(
@@ -320,6 +342,7 @@ class TelegramBot extends ChangeNotifier {
 
     if (command == '/stop') {
       subscribers.removeWhere((s) => s.id == chatId);
+      for (final chats in _waitingForVideo.values) { chats.remove(chatId); }
       await save();
       await sendText(
           chatId,
@@ -363,6 +386,7 @@ class TelegramBot extends ChangeNotifier {
   /// Exposed for the settings screen.
   Future<void> removeSubscriber(Subscriber s) async {
     subscribers.removeWhere((x) => x.id == s.id);
+    for (final chats in _waitingForVideo.values) { chats.remove(s.id); }
     await save();
     await sendText(s.id, '👋 The owner removed you from Snake Catcher alerts.');
   }

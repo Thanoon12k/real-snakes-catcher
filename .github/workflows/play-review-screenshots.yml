@@ -1,0 +1,45 @@
+name: Capture verified review screenshots
+on:
+  push:
+    branches: [play-readiness-motion-camera]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: review-screenshots-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter build apk --debug
+      - name: Enable KVM for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Capture actual app (no camera or Telegram activated)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          profile: pixel_2
+          disable-animations: true
+          script: bash tool/capture_play_screens.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: motion-camera-review-screenshots
+          path: build/review-screenshots/
+          if-no-files-found: error

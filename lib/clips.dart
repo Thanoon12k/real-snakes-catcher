@@ -21,13 +21,18 @@ class Clips {
         '${two(t.hour)}${two(t.minute)}${two(t.second)}';
   }
 
-  static Future<File> fileFor(String id) async =>
-      File('${(await folder()).path}/snake_$id.mp4');
+  static bool validId(String id) => RegExp(r'^\d{8}_\d{6}$').hasMatch(id);
+
+  static Future<File> fileFor(String id) async {
+    if (!validId(id)) throw ArgumentError('Invalid clip ID');
+    return File('${(await folder()).path}/snake_$id.mp4');
+  }
 
   static String? idOf(File f) {
     final name = f.uri.pathSegments.last;
     if (!name.startsWith('snake_') || !name.endsWith('.mp4')) return null;
-    return name.substring(6, name.length - 4);
+    final id = name.substring(6, name.length - 4);
+    return validId(id) ? id : null;
   }
 
   /// Newest first.

@@ -9,6 +9,7 @@ import 'package:gal/gal.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import 'clips.dart';
 import 'motion.dart';
@@ -51,7 +52,7 @@ class GuardPage extends StatefulWidget {
   State<GuardPage> createState() => _GuardPageState();
 }
 
-class _GuardPageState extends State<GuardPage> {
+class _GuardPageState extends State<GuardPage> with WidgetsBindingObserver {
   static const clipLengths = [5, 10, 30, 60, 120, 180, 300];
 
   /// A clip keeps extending while motion continues, but never beyond this.
@@ -64,7 +65,8 @@ class _GuardPageState extends State<GuardPage> {
   bool armed = false, recording = false, starting = false;
   double slider = sliderFromThreshold(0.01), lastMotion = 0;
   int clipSeconds = 60, clips = 0, hits = 0;
-  String cameraMode = 'day', status = 'Starting camera…';
+  String cameraMode = 'day', status = 'Enable camera to begin';
+  bool _foreground = true, _opening = false, _sample = false;
 
   Float32List? prevGrid, prevPhotoGrid;
   DateTime lastAnalysis = DateTime(0), lastMotionAt = DateTime(0);
@@ -81,6 +83,7 @@ class _GuardPageState extends State<GuardPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     bot
       ..isRecording = ((id) => recording && id == recId)
       ..currentRecordingId = (() => recording ? recId : null)
@@ -95,29 +98,45 @@ class _GuardPageState extends State<GuardPage> {
     clipSeconds = clipLengths.contains(saved) ? saved : 60;
     cameraMode = p.getString('cameraMode') ?? 'day';
     await bot.load();
-    bot.restartPolling();
+    if (_foreground) bot.restartPolling();
     if (mounted) setState(() {});
-    await _initCamera();
   }
 
-  Future<void> _initCamera() async {
-    if (widget.cameras.isEmpty) {
-      setState(() => status = 'No camera found');
-      return;
-    }
-    await [Permission.camera, Permission.microphone].request();
+  Future<void> _enableCamera() async {
+    if (_opening || !_foreground || ready) return;
+    final agreed = await showDialog<bool>(context: context, builder: (context) => AlertDialog(
+      title: const Text('Camera and microphone'),
+      content: const Text('This app measures changes in the camera image, not the type of animal. When you start the guard it records video with sound, keeps a private copy, and saves a gallery copy. Enable Telegram separately if you choose to share photos or clips with your configured recipients. Use only in places where you have permission to record. Never rely on this app for safety or emergencies.'),
+      actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Not now')), FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Enable camera'))],
+    ));
+    if (agreed != true || !mounted) return;
+    setState(() { _opening = true; _sample = false; status = 'Opening camera…'; });
     try {
-      await Gal.requestAccess();
-    } catch (_) {}
-    final back = widget.cameras.firstWhere(
+      final cameraPermission = await Permission.camera.request();
+      if (!cameraPermission.isGranted) { if (mounted) setState(() => status = 'Camera permission not granted'); return; }
+      final micPermission = await Permission.microphone.request();
+      if (!micPermission.isGranted) { if (mounted) setState(() => status = 'Microphone permission not granted'); return; }
+      final available = await availableCameras();
+      if (!_foreground || !mounted) return;
+      if (available.isEmpty) { setState(() => status = 'No camera found'); return; }
+      try { await Gal.requestAccess(); } catch (_) {}
+      if (!_foreground || !mounted) return;
+      await _initCamera(available);
+    } catch (_) { if (mounted) setState(() => status = 'Camera unavailable'); }
+    finally { if (mounted) setState(() => _opening = false); }
+  }
+
+  Future<void> _initCamera(List<CameraDescription> cameras) async {
+    final back = cameras.firstWhere(
         (x) => x.lensDirection == CameraLensDirection.back,
-        orElse: () => widget.cameras.first);
+        orElse: () => cameras.first);
     c = CameraController(back, ResolutionPreset.medium,
         enableAudio: true, imageFormatGroup: ImageFormatGroup.yuv420);
     try {
       await c!.initialize();
       // Motion checks take photos while recording; never fire the flash.
       await c!.setFlashMode(FlashMode.off).catchError((_) {});
+      if (!_foreground || !mounted) { await _releaseCamera(); return; }
       await c!.startImageStream(_onFrame);
       if (mounted) setState(() => status = 'Ready — press Start guard');
     } catch (e) {
@@ -139,7 +158,7 @@ class _GuardPageState extends State<GuardPage> {
     if (prev == null) return;
     _gotMotionScore(motionScore(prev, grid, noiseFor(cameraMode)));
 
-    if (!armed || recording || starting) return;
+    if (!_foreground || !armed || recording || starting) return;
     hits = lastMotion > threshold ? hits + 1 : 0;
     // Two motion frames in a row (~0.3 s apart) to ignore single-frame noise.
     if (hits >= 2) {
@@ -217,11 +236,12 @@ class _GuardPageState extends State<GuardPage> {
       await _resumeStream();
     } finally {
       starting = false;
+      if (!_foreground && !recording) await _releaseCamera();
     }
   }
 
   Future<void> _sendAlert(String id, FrameSnapshot frame) async {
-    if (!bot.ready || bot.recipients.isEmpty) return;
+    if (!_foreground || !bot.ready || bot.recipients.isEmpty) return;
     Uint8List? jpeg;
     try {
       jpeg = await compute(frameToJpeg, frame);
@@ -281,7 +301,7 @@ class _GuardPageState extends State<GuardPage> {
       recording = false;
       recId = null;
       recStart = recEnd = null;
-      await _resumeStream();
+      if (_foreground) { await _resumeStream(); } else { await _releaseCamera(); }
       if (!armed) await WakelockPlus.disable();
       if (mounted) setState(() {});
     }
@@ -290,7 +310,7 @@ class _GuardPageState extends State<GuardPage> {
   Future<void> _resumeStream() async {
     prevGrid = null;
     hits = 0;
-    if (c == null || !ready || c!.value.isStreamingImages) return;
+    if (!_foreground || c == null || !ready || c!.value.isStreamingImages) return;
     try {
       await c!.startImageStream(_onFrame);
     } catch (e) {
@@ -301,6 +321,7 @@ class _GuardPageState extends State<GuardPage> {
   // --------------------------------------------------------------- guard
 
   Future<void> _toggle() async {
+    if (!_foreground) return;
     if (armed) {
       // Any running clip is finished and saved by the record loop.
       setState(() {
@@ -331,8 +352,30 @@ class _GuardPageState extends State<GuardPage> {
     if (mode != null && mounted) setState(() => cameraMode = mode);
   }
 
+  Future<void> _releaseCamera() async {
+    final camera = c;
+    c = null;
+    try { await camera?.dispose(); } catch (_) {}
+    if (mounted) setState(() => status = 'Camera stopped. Enable camera to resume.');
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _foreground = true;
+      bot.restartPolling();
+    } else if (state == AppLifecycleState.paused || state == AppLifecycleState.detached || state == AppLifecycleState.hidden) {
+      _foreground = false;
+      armed = false;
+      bot.stopPolling();
+      if (!recording && !starting) unawaited(_releaseCamera());
+      unawaited(WakelockPlus.disable());
+    }
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     armed = false;
     ticker?.cancel();
     bot.stopPolling();
@@ -352,7 +395,7 @@ class _GuardPageState extends State<GuardPage> {
         title: const Row(children: [
           Image(image: AssetImage('assets/icon.png'), width: 30, height: 30),
           SizedBox(width: 10),
-          Text('Snake Catcher'),
+          Text('Motion Camera'),
         ]),
         actions: [
           IconButton(
@@ -383,7 +426,14 @@ class _GuardPageState extends State<GuardPage> {
                   child: Stack(fit: StackFit.expand, children: [
                     ready
                         ? Center(child: CameraPreview(c!))
-                        : const Center(child: CircularProgressIndicator()),
+                        : Center(child: Padding(padding: const EdgeInsets.all(16), child: Column(mainAxisSize: MainAxisSize.min, children: [
+                            Icon(_sample ? Icons.motion_photos_on : Icons.videocam_off, size: 44),
+                            Text(_sample ? 'SIMULATED DEMO — no camera or recordings' : 'Camera is off', textAlign: TextAlign.center),
+                            const SizedBox(height: 12),
+                            FilledButton(onPressed: _opening ? null : _enableCamera, child: Text(_opening ? 'Opening…' : 'Enable camera')),
+                            TextButton(onPressed: _opening ? null : () => setState(() { _sample = !_sample; lastMotion = _sample ? 0.05 : 0; status = _sample ? 'Sample motion (5%) — no recording or sharing' : 'Camera is off'; }), child: Text(_sample ? 'Exit demo' : 'Preview sample motion')),
+                            TextButton(onPressed: () => launchUrl(Uri.parse('https://thanoon12k.github.io/app-privacy-policies/snakes/'), mode: LaunchMode.externalApplication), child: const Text('Privacy policy')),
+                          ]))),
                     if (recording)
                       Positioned(
                           top: 12,
@@ -478,9 +528,8 @@ class _GuardPageState extends State<GuardPage> {
             ),
             const SizedBox(height: 6),
             const Text(
-              'Clips keep recording while motion continues (max 5 min) and are saved to '
-              'Gallery → ${Clips.galleryAlbum}. Telegram gets the first photo; '
-              'subscribers tap "Get full video" to receive the clip.',
+              'Motion detection only; no animal identification or safety guarantee. '
+              'Recordings include sound and a gallery copy. Telegram sharing is optional.',
               style: TextStyle(fontSize: 11, color: Colors.white60),
               textAlign: TextAlign.center,
             ),
