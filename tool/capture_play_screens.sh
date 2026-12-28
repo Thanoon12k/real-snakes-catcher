@@ -10,12 +10,12 @@ adb install -r build/app/outputs/flutter-apk/app-debug.apk
 adb shell am start -n com.thanoon.snake_catcher/.MainActivity
 wait_for() {
   for i in $(seq 1 20); do
-    adb shell uiautomator dump /sdcard/window.xml >/dev/null
-    adb pull /sdcard/window.xml /tmp/window.xml >/dev/null
-    if grep -Fq "$1" /tmp/window.xml; then return 0; fi
-    sleep 1
+    # Flutter may have no accessibility root during cold start. Retry safely.
+    if adb shell uiautomator dump /sdcard/window.xml >/dev/null 2>&1 && adb pull /sdcard/window.xml /tmp/window.xml >/dev/null 2>&1 && grep -Fq "$1" /tmp/window.xml; then return 0; fi
+    sleep 2
   done
-  cat /tmp/window.xml
+  cat /tmp/window.xml 2>/dev/null || true
+  adb logcat -d -t 200 | grep -E 'AndroidRuntime|flutter|FATAL EXCEPTION' | tail -40 || true
   return 1
 }
 tap_text() {
